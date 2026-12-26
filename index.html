@@ -24,8 +24,10 @@ ARSITEKTUR: state terpusat {objects, selectedId, artboard, view, tool};
   artboard di-translate ke origin lokal), outline stroke + text-to-path
   (raster trace kontur, font sistem), simplify RDP + smooth, rulers +
   guide custom, recolor dokumen + harmoni, project .json, preset microstock.
-  IMAGE TRACE: upload PNG/JPG/WebP, proses maks 800px, mode threshold
-  siluet + posterize k-means 2-12 warna, smoothing/despeckle/remove-white,
+  IMAGE TRACE: upload PNG/JPG/WebP, crop otomatis ke konten lalu proses
+  maks 1000px (preset Detail ornamen 1400px), mode threshold siluet +
+  posterize k-means 2-12 warna berbobot tepi, smoothing/despeckle sadar
+  tetangga, remove-white hanya background luar (flood dari tepi),
   kontur per warna jadi path evenodd editable (grup per warna).
 -->
 <html lang="id">
@@ -384,8 +386,9 @@ dialog::backdrop{background:rgba(10,11,13,.55)}
 
 <dialog id="traceDlg"><div class="dlg">
   <h2>Image Trace</h2>
-  <p>Ubah gambar PNG/JPG/WebP jadi path vektor yang bisa diedit. Proses dibatasi
-     maks 800px di sisi terpanjang supaya HP tidak hang, lalu diskalakan ke artboard aktif.</p>
+  <p>Ubah gambar PNG/JPG/WebP jadi path vektor yang bisa diedit. Margin kosong
+     dipotong otomatis, proses dibatasi maks 1000px (preset Detail 1400px)
+     supaya HP tidak hang, lalu diskalakan ke artboard aktif.</p>
   <div class="row"><button class="btn" id="tracePick">Pilih gambar…</button>
     <span class="empty">atau seret file gambar ke kanvas (desktop)</span></div>
   <p id="traceInfo" style="margin:10px 0 0">Belum ada gambar dipilih.</p>
@@ -395,6 +398,10 @@ dialog::backdrop{background:rgba(10,11,13,.55)}
     <figure><figcaption>After — hasil trace</figcaption>
       <canvas id="traceAfter" width="320" height="240" aria-label="Preview hasil trace"></canvas></figure>
   </div>
+  <div class="row" style="margin:8px 0 0">
+    <button class="btn" id="tracePresetDetail" aria-pressed="false">Preset: Detail ornamen</button>
+    <span class="empty">buat logo/ornamen garis tipis: warna 7, smoothing rendah,
+      despeckle konservatif, proses 1400px</span></div>
   <div class="traceModes" role="group" aria-label="Mode trace">
     <button class="btn" id="traceModeBW" aria-pressed="true">Hitam Putih / Siluet</button>
     <button class="btn" id="traceModeColor" aria-pressed="false">Warna / Posterize</button>
@@ -409,14 +416,14 @@ dialog::backdrop{background:rgba(10,11,13,.55)}
     <output id="traceColorsVal">6</output></div>
   <div class="traceCtl">
     <label for="traceSmooth">Smoothing / Corner</label>
-    <input id="traceSmooth" type="range" min="0" max="100" step="1" value="50">
-    <output id="traceSmoothVal">50</output></div>
+    <input id="traceSmooth" type="range" min="0" max="100" step="1" value="25">
+    <output id="traceSmoothVal">25</output></div>
   <div class="traceCtl">
     <label for="traceDespeckle">Despeckle (px min)</label>
     <input id="traceDespeckle" type="range" min="0" max="200" step="1" value="10">
     <output id="traceDespeckleVal">10</output></div>
   <label class="check"><input type="checkbox" id="traceRemoveWhite" checked>
-    Buang background putih (near-white tidak ditrace)</label>
+    Buang background putih luar saja (area terang di dalam bentuk tetap ditrace)</label>
   <p id="traceStats" style="margin:6px 0 0"></p>
   <p id="traceBusy" role="status"></p>
   <div class="actions">
@@ -2358,12 +2365,17 @@ function simplifyPath(o,tol,smooth){
   toast(`Simplify: ${before} → ${after} titik (toleransi ${tol})`);
 }
 /* ================= image trace: raster ke vektor =================
-   Proses maks 800px sisi terpanjang. Label per piksel (threshold / k-means)
-   -> despeckle komponen kecil -> traceContours per warna -> simplifikasi.
+   Crop otomatis ke bbox konten (margin putih tidak membuang resolusi),
+   proses maks 1000px / preset Detail ornamen 1400px sisi terpanjang.
+   Remove-white = flood fill dari tepi gambar, hanya background luar yang
+   dibuang; area terang interior tetap ditrace. Label per piksel
+   (threshold / k-means berbobot tepi) -> despeckle sadar tetangga
+   -> traceContours per warna -> simplifikasi.
    Hasil path evenodd editable; tidak ada <image>/<text> yang masuk dokumen. */
-const TRACE_MAX=800, TRACE_POINT_CAP=24000;
+const TRACE_MAX=1000, TRACE_DETAIL_MAX=1400, TRACE_POINT_CAP=24000;
 const traceState={mode:"bw",name:"",origW:0,origH:0,procW:0,procH:0,
-  pixels:null,result:null,gen:0,busy:false};
+  pixels:null,result:null,gen:0,busy:false,img:null,detail:false,
+  crop:null,lastMs:0};
 const traceYield=()=>new Promise(r=>setTimeout(r,0));
 const rgbHex=(r,g,b)=>"#"+[r,g,b].map(v=>clamp(Math.round(v),0,255)
   .toString(16).padStart(2,"0")).join("").toUpperCase();
@@ -2376,6 +2388,7 @@ function traceOpts(){return{
   despeckle:+$("#traceDespeckle").value,
   removeWhite:$("#traceRemoveWhite").checked};}
 function traceSyncUI(){
+  $("#tracePresetDetail").setAttribute("aria-pressed",traceState.detail);
   $("#traceModeBW").setAttribute("aria-pressed",traceState.mode==="bw");
   $("#traceModeColor").setAttribute("aria-pressed",traceState.mode==="color");
   $("#traceRowThreshold").hidden=traceState.mode!=="bw";
@@ -2395,21 +2408,11 @@ async function traceLoadFile(file){
   try{
     const img=await new Promise((res,rej)=>{const i=new Image();
       i.onload=()=>res(i);i.onerror=rej;i.src=url;});
-    const ow=img.naturalWidth,oh=img.naturalHeight;
-    if(!ow||!oh)throw new Error("dimensi kosong");
-    const k=Math.min(1,TRACE_MAX/Math.max(ow,oh));
-    const pw=Math.max(1,Math.round(ow*k)),ph=Math.max(1,Math.round(oh*k));
-    const c=document.createElement("canvas");c.width=pw;c.height=ph;
-    const ctx=c.getContext("2d",{willReadFrequently:true});
-    ctx.drawImage(img,0,0,pw,ph);
-    traceState.pixels=ctx.getImageData(0,0,pw,ph).data;
-    traceState.origW=ow;traceState.origH=oh;
-    traceState.procW=pw;traceState.procH=ph;
+    if(!img.naturalWidth||!img.naturalHeight)throw new Error("dimensi kosong");
+    traceState.img=img;
     traceState.name=file.name||"gambar";
     $("#traceBefore").src=url;
-    $("#traceInfo").textContent=
-      `${traceState.name} · asli ${ow}×${oh}px → diproses ${pw}×${ph}px`+
-      (k<1?` (dibatasi ${TRACE_MAX}px)`:"");
+    tracePrepare();
     openTrace();
     traceSchedule();
   }catch(e){
@@ -2417,15 +2420,91 @@ async function traceLoadFile(file){
     toast("Gambar gagal dibaca (korup?) — dokumen tidak diubah.");
   }
 }
-/* k-means deterministik: sample maks ~16rb piksel, maks 14 iterasi */
-async function traceKMeans(px,w,h,k,removeWhite,gen){
-  const total=w*h,stride=Math.max(1,Math.floor(total/16000));
+/* siapkan piksel proses: crop ke bbox konten supaya margin putih tidak
+   membuang resolusi (ornamen kecil di tengah gambar lebar tetap tajam),
+   lalu batasi sisi terpanjang. Preset Detail menaikkan batas + upscale
+   ringan maks 1,4x dari crop native agar garis 1-3px tidak putus. */
+function tracePrepare(){
+  const img=traceState.img;if(!img)return;
+  const ow=img.naturalWidth,oh=img.naturalHeight;
+  /* pindai bbox konten di salinan kecil */
+  const sk=Math.min(1,800/Math.max(ow,oh));
+  const sw=Math.max(1,Math.round(ow*sk)),sh=Math.max(1,Math.round(oh*sk));
+  const sc=document.createElement("canvas");sc.width=sw;sc.height=sh;
+  const sctx=sc.getContext("2d",{willReadFrequently:true});
+  sctx.drawImage(img,0,0,sw,sh);
+  const sd=sctx.getImageData(0,0,sw,sh).data;
+  let minX=sw,minY=sh,maxX=-1,maxY=-1;
+  for(let y=0;y<sh;y++)for(let x=0;x<sw;x++){const i=(y*sw+x)*4;
+    if(sd[i+3]<128)continue;
+    if(sd[i]>242&&sd[i+1]>242&&sd[i+2]>242)continue;
+    if(x<minX)minX=x;if(x>maxX)maxX=x;if(y<minY)minY=y;if(y>maxY)maxY=y;}
+  let cx=0,cy=0,cw=ow,ch=oh,cropped=false;
+  if(maxX>=0){
+    const pad=Math.max(4,Math.round(Math.max(ow,oh)*0.012));
+    cx=Math.max(0,Math.floor(minX/sk)-pad);cy=Math.max(0,Math.floor(minY/sk)-pad);
+    cw=Math.min(ow,Math.ceil((maxX+1)/sk)+pad)-cx;
+    ch=Math.min(oh,Math.ceil((maxY+1)/sk)+pad)-cy;
+    cropped=cw<ow*0.92||ch<oh*0.92;
+    if(!cropped){cx=0;cy=0;cw=ow;ch=oh;}
+  }
+  const maxDim=traceState.detail?TRACE_DETAIL_MAX:TRACE_MAX;
+  let k=Math.min(1,maxDim/Math.max(cw,ch));
+  if(traceState.detail&&k===1)
+    k=Math.min(1.4,maxDim/Math.max(cw,ch)); /* upscale ringan, jujur di info */
+  const pw=Math.max(1,Math.round(cw*k)),ph=Math.max(1,Math.round(ch*k));
+  const c=document.createElement("canvas");c.width=pw;c.height=ph;
+  const ctx=c.getContext("2d",{willReadFrequently:true});
+  ctx.imageSmoothingEnabled=true;ctx.imageSmoothingQuality="high";
+  ctx.drawImage(img,cx,cy,cw,ch,0,0,pw,ph);
+  traceState.pixels=ctx.getImageData(0,0,pw,ph).data;
+  traceState.origW=ow;traceState.origH=oh;
+  traceState.procW=pw;traceState.procH=ph;
+  traceState.crop={x:cx,y:cy,w:cw,h:ch,cropped};
+  $("#traceInfo").textContent=
+    `${traceState.name} · asli ${ow}×${oh}px`+
+    (cropped?` → crop konten ${cw}×${ch}px`:"")+
+    ` → diproses ${pw}×${ph}px (maks ${maxDim}px${traceState.detail?", preset Detail":""})`;
+}
+/* mask background luar: flood fill dari tepi gambar lewat piksel
+   near-white/transparan. Area terang yang terkunci di dalam bentuk
+   TIDAK masuk mask, jadi tetap ditrace dan tidak jadi bolong. */
+function traceBackgroundMask(px,w,h){
+  const mask=new Uint8Array(w*h),stack=[];
+  const isBg=i=>px[i*4+3]<128||(px[i*4]>242&&px[i*4+1]>242&&px[i*4+2]>242);
+  const push=i=>{if(!mask[i]&&isBg(i)){mask[i]=1;stack.push(i);}};
+  for(let x=0;x<w;x++){push(x);push((h-1)*w+x);}
+  for(let y=0;y<h;y++){push(y*w);push(y*w+w-1);}
+  while(stack.length){
+    const i=stack.pop(),x=i%w,y=(i/w)|0;
+    if(x>0)push(i-1);if(x<w-1)push(i+1);
+    if(y>0)push(i-w);if(y<h-1)push(i+w);
+  }
+  return mask;
+}
+/* k-means deterministik: sample merata + piksel tepi/kontras tinggi
+   (berbobot, supaya warna minoritas ornamen seperti emas tipis tetap
+   dapat cluster dan tidak tertelan hijau/putih), maks 14 iterasi */
+async function traceKMeans(px,w,h,k,bgMask,gen){
+  const total=w*h,stride=Math.max(1,Math.floor(total/14000));
   const samples=[];
+  const usable=i=>px[i*4+3]>=128&&!bgMask[i]&&
+    !(px[i*4]>242&&px[i*4+1]>242&&px[i*4+2]>242);
   for(let i=0;i<total;i+=stride){
-    const r=px[i*4],g=px[i*4+1],b=px[i*4+2],a=px[i*4+3];
-    if(a<128)continue;
-    if(removeWhite&&r>242&&g>242&&b>242)continue;
-    samples.push([r,g,b]);
+    if(usable(i))samples.push([px[i*4],px[i*4+1],px[i*4+2]]);
+  }
+  /* piksel tepi kontras tinggi (garis ornamen tipis) ditambah berbobot:
+     tanpa ini warna minoritas kalah jumlah dari bidang besar */
+  let edgeAdded=0;
+  const eStride=Math.max(1,Math.floor(total/90000));
+  for(let y=1;y<h-1&&edgeAdded<9000;y++)for(let x=1;x<w-1;x++){
+    const i=y*w+x;if(i%eStride||!usable(i))continue;
+    const d=Math.abs(px[i*4]-px[(i+1)*4])+Math.abs(px[i*4+1]-px[(i+1)*4+1])+
+            Math.abs(px[i*4+2]-px[(i+1)*4+2])+
+            Math.abs(px[i*4]-px[(i+w)*4])+Math.abs(px[i*4+1]-px[(i+w)*4+1])+
+            Math.abs(px[i*4+2]-px[(i+w)*4+2]);
+    if(d>150){const c=[px[i*4],px[i*4+1],px[i*4+2]];
+      samples.push(c,c);edgeAdded++;}
   }
   if(!samples.length)return[];
   k=Math.min(k,samples.length);
@@ -2461,7 +2540,9 @@ async function traceKMeans(px,w,h,k,removeWhite,gen){
   }
   return centers;
 }
-/* buang komponen terhubung (4-arah) lebih kecil dari minPx, per label */
+/* buang noise terisolasi: komponen < minPx HANYA dibuang bila jauh dari
+   bentuk besar. Komponen kecil yang menempel/berdekatan (<=2px) dengan
+   komponen besar adalah detail ornamen, bukan noise — dipertahankan. */
 function traceDespeckle(labels,w,h,minPx){
   if(minPx<=1)return labels;
   const n=w*h,parent=new Int32Array(n).fill(-1);
@@ -2475,31 +2556,44 @@ function traceDespeckle(labels,w,h,minPx){
   const counts=new Map();
   for(let i=0;i<n;i++){if(labels[i]<0)continue;
     const r=find(i);counts.set(r,(counts.get(r)||0)+1);}
-  for(let i=0;i<n;i++){if(labels[i]>=0&&counts.get(find(i))<minPx)labels[i]=-1;}
+  /* zona aman: dilasi 2px di sekitar komponen besar */
+  const bigMin=Math.max(minPx*4,120),nearBig=new Uint8Array(n);
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++){const i=y*w+x;
+    if(labels[i]<0||counts.get(find(i))<bigMin)continue;
+    for(let dy=-2;dy<=2;dy++)for(let dx=-2;dx<=2;dx++){
+      const nx=x+dx,ny=y+dy;
+      if(nx>=0&&nx<w&&ny>=0&&ny<h)nearBig[ny*w+nx]=1;}}
+  const keepSmall=new Set();
+  for(let i=0;i<n;i++){if(labels[i]<0)continue;
+    const r=find(i);
+    if(counts.get(r)<minPx&&nearBig[i])keepSmall.add(r);}
+  for(let i=0;i<n;i++){if(labels[i]>=0){const r=find(i);
+    if(counts.get(r)<minPx&&!keepSmall.has(r))labels[i]=-1;}}
   return labels;
 }
 async function traceCompute(gen){
   const o=traceOpts(),px=traceState.pixels,w=traceState.procW,h=traceState.procH;
   const labels=new Int16Array(w*h).fill(-1);
+  /* hanya background luar (terhubung tepi) yang dibuang */
+  const bgMask=o.removeWhite?traceBackgroundMask(px,w,h):new Uint8Array(w*h);
   let palette=[];
   if(o.mode==="bw"){
     palette=["#111111"];
     for(let i=0;i<w*h;i++){
       const r=px[i*4],g=px[i*4+1],b=px[i*4+2],a=px[i*4+3];
-      if(a<128)continue;
-      if(o.removeWhite&&r>242&&g>242&&b>242)continue;
+      if(a<128||bgMask[i])continue;
       const lum=0.2126*r+0.7152*g+0.0722*b;
       if(lum<o.threshold)labels[i]=0;
     }
   }else{
-    const centers=await traceKMeans(px,w,h,o.colors,o.removeWhite,gen);
+    const centers=await traceKMeans(px,w,h,o.colors,bgMask,gen);
     if(!centers||gen!==traceState.gen)return null;
     palette=centers.map(c=>rgbHex(c[0],c[1],c[2]));
     for(let y=0;y<h;y++){
       for(let x=0;x<w;x++){const i=y*w+x;
         const r=px[i*4],g=px[i*4+1],b=px[i*4+2],a=px[i*4+3];
-        if(a<128)continue;
-        if(o.removeWhite&&r>242&&g>242&&b>242)continue;
+        if(a<128||bgMask[i])continue;
+        /* near-white interior: masuk warna terdekat, bukan bolong */
         let bi=0,bd=Infinity;
         centers.forEach((c,ci)=>{const d=(r-c[0])**2+(g-c[1])**2+(b-c[2])**2;
           if(d<bd){bd=d;bi=ci;}});
@@ -2508,11 +2602,20 @@ async function traceCompute(gen){
       if(y%160===159){await traceYield();if(gen!==traceState.gen)return null;}
     }
   }
+  /* bersihkan speckle label 1px (noise JPEG): piksel yang 7-8 tetangganya
+     satu label lain mengikuti tetangga; garis ornamen >=2px tidak tersentuh */
+  {const src=Int16Array.from(labels);
+   for(let y=1;y<h-1;y++)for(let x=1;x<w-1;x++){const i=y*w+x,l=src[i];
+     if(l<0)continue;let other=-2,cnt=0;
+     for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){
+       if(!dx&&!dy)continue;const nl=src[i+dy*w+dx];
+       if(nl!==l){if(other===-2)other=nl;if(nl===other)cnt++;}}
+     if(cnt>=7&&other>=0)labels[i]=other;}}
   traceDespeckle(labels,w,h,o.despeckle);
   /* kontur per warna + simplifikasi; naikkan toleransi bila titik meledak */
   const areas=new Array(palette.length).fill(0);
   labels.forEach(l=>{if(l>=0)areas[l]++});
-  let tol=0.4+(o.smoothing/100)*2.6, layers=[], totalPts=0;
+  let tol=0.25+(o.smoothing/100)*2.2, layers=[], totalPts=0;
   for(let attempt=0;attempt<6;attempt++){
     layers=[];totalPts=0;
     const order=palette.map((c,i)=>i).filter(i=>areas[i]>0)
@@ -2521,7 +2624,7 @@ async function traceCompute(gen){
       const mask=new Uint8Array(w*h);
       for(let i=0;i<w*h;i++)mask[i]=labels[i]===li?1:0;
       let rings=traceContours(mask,w,h);
-      if(o.smoothing>=55)rings=rings.map(r=>chaikin(r,true));
+      if(o.smoothing>=65)rings=rings.map(r=>chaikin(r,true));
       rings=rings.map(r=>simplifyRing(r,tol)).filter(r=>r.length>=3);
       if(!rings.length)continue;
       totalPts+=rings.reduce((a,r)=>a+r.length,0);
@@ -2556,7 +2659,7 @@ function traceSchedule(){
 }
 async function traceRun(){
   if(!traceState.pixels)return;
-  const gen=++traceState.gen;
+  const gen=++traceState.gen,t0=performance.now();
   traceState.busy=true;
   $("#traceBusy").textContent="Memproses trace…";
   $("#traceApply").disabled=true;
@@ -2565,9 +2668,10 @@ async function traceRun(){
     const res=await traceCompute(gen);
     if(!res||gen!==traceState.gen)return;
     traceState.result=res;
+    traceState.lastMs=Math.round(performance.now()-t0);
     traceDrawPreview(res);
     $("#traceStats").textContent=res.layers.length
-      ?`Hasil: ${res.layers.length} warna · ${res.paths} ring path · ${res.points.toLocaleString("id-ID")} titik`+
+      ?`Hasil: ${res.layers.length} warna · ${res.paths} ring path · ${res.points.toLocaleString("id-ID")} titik · ${(traceState.lastMs/1000).toLocaleString("id-ID",{maximumFractionDigits:1})} dtk`+
         (res.points>TRACE_POINT_CAP?" (masih padat — naikkan Smoothing/Despeckle)":"")
       :"Hasil kosong — coba naikkan Threshold, matikan Buang background putih, atau turunkan Despeckle.";
     $("#traceApply").disabled=!res.layers.length;
@@ -2606,11 +2710,24 @@ function traceApply(){
   setSel([inserted.id]);commit();
   window.__lastTrace={mode:traceState.mode,colors:res.layers.length,
     paths:res.paths,points:res.points,origW:traceState.origW,
-    origH:traceState.origH,procW:pw,procH:ph};
+    origH:traceState.origH,procW:pw,procH:ph,detail:traceState.detail,
+    crop:traceState.crop,ms:traceState.lastMs};
   $("#traceDlg").close();
   toast(`Trace masuk kanvas: ${res.layers.length} warna, ${res.points.toLocaleString("id-ID")} titik — Undo untuk batal`);
 }
+/* satu tap buat ornamen/logo garis tipis */
+function tracePresetDetail(){
+  traceState.detail=true;traceState.mode="color";
+  $("#traceColors").value="7";
+  $("#traceSmooth").value="20";
+  $("#traceDespeckle").value="6";
+  $("#traceRemoveWhite").checked=true;
+  if(traceState.img)tracePrepare();
+  traceSyncUI();traceSchedule();
+  toast("Preset Detail ornamen aktif: warna 7, smoothing 20, despeckle 6, proses maks 1400px");
+}
 function bindTrace(){
+  $("#tracePresetDetail").onclick=tracePresetDetail;
   $("#tracePick").onclick=()=>$("#traceFile").click();
   $("#traceFile").onchange=e=>{traceLoadFile(e.target.files[0]);e.target.value=""};
   $("#traceModeBW").onclick=()=>{traceState.mode="bw";traceSchedule()};
